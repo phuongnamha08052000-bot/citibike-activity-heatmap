@@ -1,0 +1,281 @@
+---
+title: "CitiBike's Activity and Balance visualization"
+author:
+  - name: Nam Ha
+date: last-modified
+date-format: long
+format:
+  pdf:
+    toc: true
+    number-sections: true
+    colorlinks: true
+  html:
+    toc: true
+    number-sections: true
+    code-fold: show
+    code-tools: true
+    code-link: true
+    theme:
+      light: flatly
+      dark: darkly
+    embed-resources: true
+execute:
+  eval: true
+  warning: false
+  message: false
+  error: false
+  echo: true
+---
+
+# Workflow, deriving activity and imbalance measures
+
+
+```{r}
+#| label: setup
+
+library(tidyverse)
+```
+
+
+```{r}
+#| label: loaddata
+
+
+savefile <- "data/201909-citibike-tripdata.csv"
+
+if (!file.exists(savefile)) {
+  url <- str_c("https://s3.amazonaws.com/tripdata/",
+               "201909-citibike-tripdata.csv.zip")
+  download.file(url = url, destfile = savefile )
+  }
+
+df <- read_csv(savefile)
+```
+
+
+#Replace spaces in column names with "_"
+
+```{r}
+#| label: renamedata
+
+
+df <- df |> rename_with(~ gsub(' ', '_', .) )
+```
+
+
+#Remove rows where station names are missing (NA) and keep only rows where end_station_name = start_station_name
+
+```{r}
+#| label: tidymissing
+
+
+df <- 
+  df |> 
+  filter(
+    if_any(contains('station_name'), ~ !is.na(.)),
+    end_station_name %in% start_station_name
+  )
+```
+
+
+
+```{r}
+#| label: pivotdata
+
+#Pivot: combine start_station_name & end_station_name into 1 column station_name with a companion column start_end indicating start or end of ride (pivot so each row = one station event)
+#Mutate: day - pulls the day of the month from starttime if a start row; stoptime if end row; hour: pulls the hour from the timestamp
+#Reorder: orders station_name as a factor for plotting
+#installing lubridate to extract day and hour is numeric rather than strings
+
+library(lubridate)
+
+df <- 
+  df |>
+  pivot_longer(
+    cols = c(start_station_name, end_station_name), 
+    names_to = "start_end",
+    values_to = "station_name"
+  ) |>
+  mutate(
+    #choose the right timestamp for each row
+    ts   = if_else(start_end == "start_station_name", starttime, stoptime),
+    day  = day(ts),       #day of month (1–31), used to compute daily averages
+    hour = hour(ts)       #hour of day 
+  ) |>
+  mutate(     #mutate hours and label 
+    hour = factor(hour,
+              levels = 0:23,
+              labels = c("12 AM", "1 AM", "2 AM", "3 AM", "4 AM", "5 AM", 
+                         "6 AM", "7 AM", "8 AM", "9 AM", "10 AM", "11 AM", 
+                         "12 PM", "1 PM", "2 PM", "3 PM", "4 PM", "5 PM", 
+                         "6 PM", "7 PM", "8 PM", "9 PM", "10 PM", "11 PM"))
+  )
+```
+
+
+```{r}
+#| label: activitybalance
+
+
+df <- df |>
+  group_by(station_name, hour) |>
+  summarise(
+    activity = n() / n_distinct(day),    #avg no. of station-events per day at that station and hour
+    balance  = (sum(start_end == "start_station_name") - 
+                sum(start_end == "end_station_name")) / n_distinct(day),
+    .groups = "drop"
+  ) |>
+  mutate(   #reorder stations by their max activity so busy stations group together
+    station_name = forcats::fct_rev(
+      forcats::fct_reorder(station_name, activity, .fun = max, .desc = TRUE)
+  )
+)
+
+```
+
+
+
+```{r}
+glimpse(df)
+head(df,10)
+```
+
+
+# Workflow, scaling measures to visual ranges
+
+```{r}
+#| label: scaling
+
+
+library(scales)
+
+df <-
+  df |>
+  mutate(
+    hue = if_else(balance < 0, 20, 230),  #encode hues, 20=red-ish (dest.); 230 = blue-ish (orig.)
+    
+    #encodes saturation, activity level to fade low-activity hours toward gray
+    #vivid colors only when both activity and imbalance are strong
+    saturation = rescale(abs(balance),   
+                         from = range(abs(balance), na.rm = TRUE),
+                         to   = c(30, 100)) *
+                 rescale(activity,
+                         from = range(activity, na.rm = TRUE),
+                         to   = c(0.3, 1)),
+    
+    #encodes luminance, sqrt() softens contrast between busy & quiet stations
+    #high activity = brighter, low = darker
+    luminance = rescale(sqrt(activity),
+                        from = range(sqrt(activity), na.rm = TRUE),
+                        to   = c(25, 90))
+  )
+```
+
+
+
+# Workflow, mapping data to visual channels
+
+```{r}
+#| label: mapping
+#| fig-width: 8
+#| fig-height: 40
+#| fig-cap: "Recreation of the Center for Spatial Research's Activity and Balance visualization."
+
+p <- 
+  df |>
+  ggplot() +
+  scale_fill_identity() +  #tells ggplot to not transform fill and use colors as provided
+  geom_tile(         #create a tile for each station_name x hour pair
+    mapping = aes(
+      x = hour,       #place columns by 24 hours of a day
+      y = station_name,    #place rows by station
+      fill = hcl(h = hue, c = saturation, l = luminance)   #create tile color from scaled hcl
+    ),
+    width = 0.95,   #set width and height slightly less than 1 so tiles don't overlap
+    height = 0.95
+  ) +
+  scale_x_discrete(position = "top") +
+  theme_dark() +  #setting theme to align with the Center's ver
+  theme(
+    panel.background = element_blank(),
+    panel.grid = element_blank(),
+    plot.background = element_rect(fill = "#333333"),
+    axis.text.x = element_text(color = "#888888", size = 16 / .pt),
+    axis.text.y = element_text(color = "#888888", size =  7 / .pt)
+  ) +
+  labs(x = "Hour of Day", y = "Station Name")   #labeling axes
+
+
+ggsave("activity_balance2019.pdf", plot = p, width = 8, height = 40)
+
+print(p)
+```
+
+
+
+::: 
+Both the Columbia Center for Spatial Research's version and my recreation make critical assumptions about how accurately these visual patters reflect actual demand and rebalancing needs:
+  The visualization assumes that all stations have unlimited capacity, that every station always has bikes available for riders and docks available for returning bikes, and every observed trip reflects genuine user demand. It also assumes that all stations operate under perfect conditions, that bikes, docks and connectivity are always available and functional. It treats departures and arrivals as direct indicators of rider behavior rather than as outcomes constrained by operational factors. 
+  In reality, stations often run empty or full, especially during commuting peaks when demand is highest and rebalancing is slower than bike usage. Stations also frequently experience broken bikes, faulty docks, or maintenance-related downtime. By excluding capacity or availability of bikes data, the chart overlooks cases where demand is unmet because no bikes or docks were available. 
+
+  This assumption strongly impacts our interpretation of both activity levels and balance:
+-Activity: Luminance encodes ride volume, but darker/low brightness may not always indicate a quiet station. In reality, it may indicate that a station was inactive because it was empty due to unavailable bikes to depart or lack of functioning bikes, or full due to no available docks to receive arrivals. Brighter areas don't always reflect busier times or stations, they might reflect stations with more bike docks or bikes, not higher usage rates.
+
+-Balance: The visualization uses red vs blue hues to indicate more arrivals (destination stations) vs more departures (origin stations), and saturation to convey the magnitude of that imbalance. However, strong saturation might not always mean strong inbound demand. In reality, a saturated red cell could mean that a station's dock filled early in the day and halting new arrivals, or maintenance gaps or equipment downtime, rather than sustained inbound demand. Or a highly sturated blue zone could mean the station is empty and unable to serve new departures, rather than genuine excess of outbound trips.
+All together, these elements make the heatmap visually compelling yet potentially misleading if interpreted as genuine rider demand.
+
+  To better differentiate between true demand and system constraints, additional datasets would be much needed:
+-Station capacity and real-time availability data of number of available bikes and open docks per hour.
+-Rebalancing operation logs detailing when and how many bikes were moved manually.
+-Maintenance logs and Service quality metrics of bikes and docks.
+-Weather and event data influencing short-term demand fluctuations.
+These data would help to better supplement and clarify patterns such as consistently high activity in downtown or morning imbalances in Harlem relect actual actual commuter flows, rebalancing inefficiencies, or infrastructural issues such as broken bikes or faulty docks. Integrating this information can help transform the visualization from a descriptive graphic into a true diagnostic tool for operations and system management.
+:::
+
+
+
+# Redesign considerations 
+
+
+
+::: {.callout-note title="Answer"}
+Improvement Considerations
+The Center's graphic arranges station alphabetically on the y-axis, making it difficult to convey temporal activity and balance patterns to geography or operational clusters. This ordering limits the audience's ability to detect regional relationships and rebalancing challenges that follow physical or behavioral patterns across Manhattan.
+  By sorting stations alphabetically rather than geographically, the visualization conceals spatial dependencies such as uptown/downtown routes or cross-borough imbalance along avenues and bridges. Stations near major transit hubs like Penn Station or Grand Central likely share similar rush-hour peaks, while residential areas uptown may show opposite temporal trends. When these stations are scattered alphabetically, such patterns blur into noise rather than forming interpretable clusters. 
+  Furthermore, if nearby stations experience shared operational disruptions such as broken docks or unavailable bikes after maintenance, the alphabetical layout conceals these inactive spots. In a geographically ordered plot, such anomalies would appear as faded regions, visually signaling localized service issues or mechanical faults rather than low demand.
+  
+  Reordering stations by geography or activity level could reveal several new insights:
+-Geographical ordering: would expose spatial gradients in demand, such as high evening arrivals in downtown zones or persistent morning departures from residential clusters. It would also make it easier to identify regional bottlenecks, such as when multiple adjacent stations show similar saturation patterns, suggesting a shared capacity or maintenance issue.
+
+-Ordering by activity level: would group high-traffic stations toward one side of the heatmap, emphasizing system hotspots where rebalancing solutions might give the greatest benefit. This method can also help analysts compare usage variability between busy and quiet stations across the day.
+
+-Ordering by balance variability: could highlight stations with consistent inflow or outflow problems, such as persistent imbalance over time often signals the need for operational rebalancing, additional docks, or nearby station expansion.
+
+Incorporating operational data, such as the frequency of faulty docks or broken bikes, into these sorting schemes would further refine the analysis. If a cluster of geographically adjacent stations shows low luminance conveying low activity but coincides with high maintenance downtime, the visualization could distinguish between true lack of usage and service disruption. While high activity but persistent imbalance could point to rebalancing inefficiencies rather than technical issues.
+
+  Each reordering approach has its own trade-offs:
+-Alphabetical order allows easy lookup of individual stations but hides spatial meaning.
+-Geographical order enhances pattern recognition but can be confusing for users unfamiliar with NYC's layout.
+-Activity level ordering improves readability of usage intensity but lacks locational context.
+
+To balance these, a hybrid design might be the most effective, such as grouping stations geographically first and then sorting within each region by activity or rebalancing imbalance. To pair with the visualization, an interactive legend or map could let users toggle between views, helping both operational staff and analysts distinguish between true behavioral demand, capacity constraints, and mechanical failures such as dock malfunctions or bike outages.
+
+:::
+
+
+
+
+
+---
+references:
+- id: cucsr2013
+  type: webpage
+  author: Columbia University Center for Spatial Research
+  issued:
+  - year: 2013
+  title: An investigation into ways to rebalance CitiBike stations throughout New York City.
+  container-title: Citibike Rebalancing Study
+  URL: https://c4sr.columbia.edu/projects/citibike-rebalancing-study
+---
+
+# References {.unnumbered}
